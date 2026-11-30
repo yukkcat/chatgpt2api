@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any, Sequence
 
-from sqlalchemy import Column, Integer, String, Text, select, text
+from sqlalchemy import Column, Integer, String, Text, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
@@ -22,13 +22,15 @@ from services.storage.base import (
     StorageSnapshot,
 )
 from services.storage.mutation import item_key, normalize_items, normalize_mutation
+from services.application_schema_migrations import access_token_digest
 
 
 class AccountModel(DatabaseBase):
     __tablename__ = "accounts"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    access_token = Column(String(2048), unique=True, nullable=False, index=True)
+    access_token = Column(Text, nullable=False)
+    access_token_hash = Column(String(64), index=True)
     data = Column(Text, nullable=False)
 
 
@@ -191,11 +193,17 @@ class DatabaseStorageBackend(StorageBackend):
                 serialized = self._serialize(item)
                 row = existing.get(key)
                 if row is None:
-                    session.add(model(**{model_key: key}, data=serialized))
+                    values = {model_key: key, "data": serialized}
+                    if collection == "accounts":
+                        values["access_token_hash"] = access_token_digest(key)
+                    session.add(model(**values))
                     inserted += 1
-                elif self._deserialize(row.data) != item:
-                    row.data = serialized
-                    updated += 1
+                else:
+                    if collection == "accounts":
+                        row.access_token_hash = access_token_digest(key)
+                    if self._deserialize(row.data) != item:
+                        row.data = serialized
+                        updated += 1
 
             if inserted or updated or deleted:
                 revision_row.version += 1
@@ -259,12 +267,27 @@ class DatabaseStorageBackend(StorageBackend):
                 mutation.expected_revision,
                 current_revision,
             )
-            rows = (
-                session.query(model).filter(key_column.in_(target_keys)).all()
-                if target_keys
-                else []
-            )
-            existing = {str(getattr(row, model_key)): row for row in rows}
+            if not target_keys:
+                rows = []
+            elif collection == "accounts":
+                digests = {access_token_digest(key) for key in target_keys}
+                rows = (
+                    session.query(model)
+                    .filter(
+                        or_(
+                            model.access_token_hash.in_(digests),
+                            model.access_token_hash.is_(None),
+                        )
+                    )
+                    .all()
+                )
+            else:
+                rows = session.query(model).filter(key_column.in_(target_keys)).all()
+            existing = {
+                str(getattr(row, model_key)): row
+                for row in rows
+                if str(getattr(row, model_key)) in target_keys
+            }
             inserted = 0
             updated = 0
             deleted = 0
@@ -280,11 +303,17 @@ class DatabaseStorageBackend(StorageBackend):
                 serialized = self._serialize(item)
                 row = existing.get(key)
                 if row is None:
-                    session.add(model(**{model_key: key}, data=serialized))
+                    values = {model_key: key, "data": serialized}
+                    if collection == "accounts":
+                        values["access_token_hash"] = access_token_digest(key)
+                    session.add(model(**values))
                     inserted += 1
-                elif self._deserialize(row.data) != item:
-                    row.data = serialized
-                    updated += 1
+                else:
+                    if collection == "accounts":
+                        row.access_token_hash = access_token_digest(key)
+                    if self._deserialize(row.data) != item:
+                        row.data = serialized
+                        updated += 1
 
             if inserted or updated or deleted:
                 revision_row.version += 1

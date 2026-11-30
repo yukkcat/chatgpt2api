@@ -27,8 +27,15 @@
 连接池参数和 `CHATGPT2API_AUTH_KEY` 属于启动基础设施配置，不存入应用设置。
 
 切换数据库不会自动导入旧 JSON、JSONL、Git 或旧账号 SQLite 数据，也不会双写。
-目标数据库一经选中即为唯一事实来源，空库按当前 Schema 初始化。Schema 升级与
-应用数据导入是两类不同操作，不能由启动流程静默混在一起。
+目标数据库一经选中即为唯一事实来源，空库按当前 Schema 初始化。已有数据库在启动时
+按版本记录执行显式 Schema 迁移；Schema 升级与应用数据导入是两类不同操作，不会
+由启动流程推断或混入旧数据导入。
+
+AT 原文完整存储，不设置应用层字符数上限。Account Repository 使用 SHA-256
+摘要索引查找候选账号，再比较完整 AT；摘要不作为账号身份或唯一性约束。已有库
+首次升级时会移除 AT 原文索引、回填摘要，并将 PostgreSQL 的 AT 列改为 `TEXT`。
+迁移由 `services/application_schema_migrations.py` 定义，版本记录在
+`application_schema_migrations` 表；建表与迁移在同一数据库锁和事务内执行。
 
 ## 访问与并发规则
 

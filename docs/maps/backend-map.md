@@ -118,7 +118,8 @@ flowchart LR
 
 | Module | Role | Boundary |
 | --- | --- | --- |
-| `services/application_database.py` | Resolves SQLite/PostgreSQL and owns shared SQLAlchemy engines | Infrastructure only; it does not merge repositories |
+| `services/application_database.py` | Resolves SQLite/PostgreSQL, owns shared SQLAlchemy engines, and serializes schema initialization | Infrastructure only; it does not merge repositories |
+| `services/application_schema_migrations.py` | Applies versioned schema upgrades within the initialization transaction | Does not import data from other stores; see [storage architecture](../storage-architecture.md) |
 | `services/storage/factory.py` | Constructs the Account Repository adapter | It is not a global storage switch |
 | `services/storage/file_lock.py` | Coordinates file-backed mutations | Used only by file-backed owners |
 | `services/bounded_task_runner.py` and account-processing modules | Bound process work | Their capacity is not image-generation concurrency |

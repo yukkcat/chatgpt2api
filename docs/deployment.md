@@ -97,6 +97,11 @@ SQLite 文件。图片文件及其相关索引仍按图片存储边界管理。�
 
 ## 升级
 
+应用启动时会自动执行尚未应用的版本化 Schema 迁移。结构变更与迁移版本记录
+在同一事务内提交；失败时回滚并中止本次初始化。迁移期间可能等待数据库锁，
+升级时应先停止旧版本实例，再启动新版本。当前 AT 结构迁移的行为见
+[`storage-architecture.md`](storage-architecture.md#数据库选择与切换)。
+
 升级前先在系统设置中执行一次 R2 备份，并确认状态为成功。备份归档始终包含
 Application Database：SQLite 使用 `data/application-database.sqlite3`，PostgreSQL
 使用 `data/application-database.pgdump`。图片任务记录、PPT / PSD 文件和图片目录
