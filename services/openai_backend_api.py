@@ -34,6 +34,7 @@ from services.image_failure import (
     classify_upstream_message,
     classify_task_failure,
     image_failure,
+    is_reply_message,
     is_terminal_message_status,
     merge_message_failure,
     structured_upstream_codes,
@@ -2650,12 +2651,12 @@ class OpenAIBackendAPI:
         candidates: list[tuple[bool, float, Dict[str, Any], str]] = []
         for node in (conversation.get("mapping") or {}).values():
             message = (node or {}).get("message") or {}
-            if ((message.get("author") or {}).get("role") or "") != "assistant":
-                continue
             content = message.get("content") if isinstance(message.get("content"), dict) else {}
-            content_type = str(content.get("content_type") or "").strip().lower()
-            recipient = str(message.get("recipient") or "").strip().lower()
-            if content_type in {"code", "thoughts", "reasoning_recap"} or recipient not in {"", "all"}:
+            if not is_reply_message(
+                str((message.get("author") or {}).get("role") or ""),
+                str(content.get("content_type") or ""),
+                str(message.get("recipient") or ""),
+            ):
                 continue
             answer = self._search_message_text(message)
             if not answer:

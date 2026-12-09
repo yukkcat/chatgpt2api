@@ -12,6 +12,7 @@ from concurrent.futures import (
     as_completed,
     wait,
 )
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Iterator
 
@@ -35,6 +36,7 @@ from services.image_failure import (
     classify_upstream_message,
     extract_message_facts,
     image_failure,
+    is_reply_message,
     is_terminal_message_status,
     image_failure_priority,
     merge_message_failure,
@@ -1131,6 +1133,10 @@ def conversation_base_event(event_type: str, state: ConversationState, **extra: 
         "message_type": state.message_type,
         "message_role": str(state.message_facts.get("role") or ""),
         "content_type": str(state.message_facts.get("content_type") or ""),
+        "message_id": str(state.message_facts.get("message_id") or ""),
+        "message_recipient": str(state.message_facts.get("recipient") or ""),
+        "message_status": str(state.message_facts.get("status") or ""),
+        "message_end_turn": state.message_facts.get("end_turn") is True,
         "_terminal_tool_arguments": (
             dict(state.terminal_tool_arguments)
             if state.terminal_tool_arguments is not None else None
@@ -1252,6 +1258,48 @@ def text_backend() -> OpenAIBackendAPI:
     return backend
 
 
+class ReplyText:
+    """Select the reply text from conversation events.
+
+    A reasoning model may think, call a tool (for example Python to inspect an
+    attached image) and then continue writing in a new message, all within one
+    turn. Only assistant messages addressed to the user are reply text; a new
+    reply message after earlier reply text starts a new paragraph. The reply is
+    finished once its message is terminal with ``end_turn``; the events that
+    follow (title, metadata) carry no reply text.
+    """
+
+    def __init__(self) -> None:
+        self.message_id = ""
+        self.finished = False
+        self._pending_break = False
+
+    def delta(self, event: dict[str, Any]) -> str:
+        role = str(event.get("message_role") or "").strip().lower()
+        if role == "tool" or (
+            role == "assistant"
+            and not is_reply_message(role, str(event.get("content_type") or ""), str(event.get("message_recipient") or ""))
+        ):
+            return ""
+        message_id = str(event.get("message_id") or "")
+        text = str(event.get("delta") or "") if event.get("type") == "conversation.delta" else ""
+        if text:
+            if message_id and message_id != self.message_id:
+                self._pending_break = bool(self.message_id)
+                self.message_id = message_id
+            if self._pending_break and text.strip():
+                text = "\n\n" + text.lstrip("\n")
+                self._pending_break = False
+        if (
+            self.message_id
+            and message_id == self.message_id
+            and event.get("message_end_turn") is True
+            and is_terminal_message_status(event.get("message_status"))
+        ):
+            self.finished = True
+        return text
+
+
 def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) -> Iterator[str]:
     attempted_tokens: set[str] = set()
     token = getattr(backend, "access_token", "")
@@ -1268,22 +1316,24 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
             _remember_text_account(backend, token)
             active_backend = OpenAIBackendAPI(access_token=token)
             _remember_text_account(active_backend, token)
-            for event in conversation_events(
+            reply = ReplyText()
+            with closing(conversation_events(
                 active_backend,
                 messages=request.messages,
                 model=request.model,
                 prompt=request.prompt,
                 thinking_effort=request.thinking_effort,
-            ):
-                structured_failure = event.get("_image_failure")
-                if isinstance(structured_failure, ImageFailure):
-                    raise ImageFailureError(failure=structured_failure)
-                if event.get("type") != "conversation.delta":
-                    continue
-                delta = str(event.get("delta") or "")
-                if delta:
-                    emitted = True
-                    yield delta
+            )) as events:
+                for event in events:
+                    structured_failure = event.get("_image_failure")
+                    if isinstance(structured_failure, ImageFailure):
+                        raise ImageFailureError(failure=structured_failure)
+                    delta = reply.delta(event)
+                    if delta:
+                        emitted = True
+                        yield delta
+                    if reply.finished:
+                        break
             account_service.mark_text_used(token)
             return
         except Exception as exc:

@@ -27,6 +27,19 @@
 
 SSE 未携带完整结果时，后端会根据已有的 `conversation_id`、任务事实和流状态继续读取会话或图片任务，再决定是否有输出资产、文本结果或失败。这个补查过程属于后端协议层；Studio 和其他页面不自行轮询上游 Conversation。
 
+## 文本回复
+
+文本接口（Chat Completions、Responses、Messages 共用 `stream_text_deltas`）只输出写给用户的回复。推理模型在同一轮里可能先思考、调用工具（例如用 Python 查看附带的图片），再用新的一条消息继续回答。`ReplyText` 按解析层保留的消息事实判断每个增量属于哪条消息：
+
+| 消息 | 是否计入回复 |
+| --- | --- |
+| assistant，`recipient` 为 `all` 或为空，`content_type` 不是 `code`、`thoughts`、`reasoning_recap` | 是 |
+| assistant 写给工具的消息（`recipient` 不是 `all`，或 `content_type` 为 `code`） | 否 |
+| 思考过程（`thoughts`、`reasoning_recap`） | 否 |
+| 工具输出（`author.role` 为 `tool`） | 否 |
+
+这条规则由 `is_reply_message` 统一提供，搜索结果解析使用同一规则。同一轮里先后有两条回复消息时，后一条前面补一个空行。回复消息状态为终态且 `end_turn` 为 `true` 后，文本流立即结束，不再等待之后的标题、审核和统计事件。
+
 ## 文本、JSON 和失败
 
 没有有效图片资产时，终态 assistant 的普通文本 / 代码内容会分类为 `upstream_text_reply`，按 HTTP 400 的图片文本结果返回。它不是账号失败，也不会触发账号切换。

@@ -891,6 +891,22 @@ def _current_conversation_turn(data: Any) -> list[Mapping[str, Any]]:
     return messages[last_user_index + 1:]
 
 
+REPLY_HIDDEN_CONTENT_TYPES = frozenset({"code", "thoughts", "reasoning_recap"})
+
+
+def is_reply_message(role: str, content_type: str = "", recipient: str = "") -> bool:
+    """Return whether an assistant message belongs to the reply shown to the user.
+
+    Reasoning, tool calls addressed to another recipient and tool output are
+    intermediate steps of the same turn, not part of the reply text.
+    """
+    if str(role or "").strip().lower() != "assistant":
+        return False
+    if str(content_type or "").strip().lower() in REPLY_HIDDEN_CONTENT_TYPES:
+        return False
+    return str(recipient or "").strip().lower() in {"", "all"}
+
+
 def terminal_assistant_text(data: Any) -> str:
     for message in reversed(_current_conversation_turn(data)):
         role = str(_mapping(message.get("author")).get("role") or "").strip().lower()
@@ -972,6 +988,8 @@ def extract_message_facts(value: Any) -> dict[str, Any]:
                 facts["status"] = str(item.get("status") or "").strip().lower()
             if isinstance(item.get("end_turn"), bool):
                 facts["end_turn"] = item["end_turn"]
+            if (author or content) and isinstance(item.get("recipient"), str):
+                facts["recipient"] = str(item.get("recipient") or "").strip().lower()
             if item.get("is_error") is True or bool(item.get("error")):
                 facts["is_error"] = True
             if item.get("blocked") is True:
@@ -1010,6 +1028,8 @@ def extract_message_facts(value: Any) -> dict[str, Any]:
                 facts["status"] = patch_value.strip().lower()
             elif path.endswith("/message/end_turn") and isinstance(patch_value, bool):
                 facts["end_turn"] = patch_value
+            elif path.endswith("/message/recipient") and isinstance(patch_value, str):
+                facts["recipient"] = patch_value.strip().lower()
             elif path.endswith(("/message/is_error", "/message/metadata/is_error")) and patch_value is True:
                 facts["is_error"] = True
             elif path.endswith(("/message/error", "/message/metadata/error")) and bool(patch_value):
