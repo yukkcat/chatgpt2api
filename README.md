@@ -166,6 +166,8 @@ Authorization: Bearer <auth-key>
 | `/v1/ppt/generations`               | `POST`       | PPT 任务快捷入口                                     |
 | `/v1/psd/generations`               | `POST`       | PSD 任务快捷入口                                     |
 | `/files/{file_path}`                | `GET`        | 公开下载随机存储路径下的生成文件                     |
+| `/v1/conversations/{id}`            | `GET`        | 读取保存的会话（含中断后已在上游答完的回复）         |
+| `/v1/conversations/{id}/files/{file_id}` | `GET`   | 下载保存的会话中用户上传的附件                       |
 
 文件任务的创建、查询和删除按 API Key 隔离；任务返回的 `/files/...` 链接与生成图片一样无需鉴权，持有链接即可下载。公开下载会校验路径及文件类型，拒绝路径穿越。
 
@@ -177,6 +179,25 @@ curl http://localhost:3000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer <auth-key>" \
   -d '{"model":"gpt-5","messages":[{"role":"user","content":"介绍一下这个项目"}],"stream":true}'
+```
+
+</details>
+
+<details>
+<summary>保存的会话（可选）</summary>
+
+文本请求默认是上游的临时会话：每次都重发完整历史，账号里不留记录。`/v1/chat/completions` 可以加 `conversation` 字段改用保存的会话：
+
+- `"conversation": {"store": true}`：在一个上游账号里新建会话，`messages` 作为第一轮发送。
+- `"conversation": {"id": "<会话 id>"}`：在同一个上游账号、同一个会话里接着问，`messages` 只放新的消息；默认接在会话当前的最后一条消息后面，也可以加 `"parent_message_id"` 指定接在哪一条后面。
+
+非流式响应和流式的最后一块带 `conversation`：`id`（会话 id，接着问时传回来）、`chatgpt_conversation_id`、`message_id`（这一轮回复的消息 id）和可能有的 `title`；流式的第一块就带 `id`，连接中断后可以用 `GET /v1/conversations/{id}` 读回上游已经答完的回复。会话 id 只对创建它的密钥有效。只支持文本回复，图片模型和联网搜索不支持；不使用响应缓存。
+
+```bash
+curl http://localhost:3000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <auth-key>" \
+  -d '{"model":"gpt-5","messages":[{"role":"user","content":"记住这个数字：42"}],"conversation":{"store":true}}'
 ```
 
 </details>

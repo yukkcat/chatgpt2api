@@ -151,6 +151,8 @@ Authorization: Bearer <auth-key>
 | `/v1/ppt/generations` | `POST` | PPT task shortcut |
 | `/v1/psd/generations` | `POST` | PSD task shortcut |
 | `/files/{file_path}` | `GET` | Publicly downloads a generated file from its random storage path |
+| `/v1/conversations/{id}` | `GET` | Reads a stored conversation, including replies upstream finished after the client disconnected |
+| `/v1/conversations/{id}/files/{file_id}` | `GET` | Downloads a file the user attached in a stored conversation |
 
 Creating, querying, and deleting file tasks is isolated by API key. The `/files/...` links returned by successful tasks work like generated-image links: anyone holding the link can download the asset without authentication. Public downloads validate paths and file types and reject path traversal.
 
@@ -162,6 +164,25 @@ curl http://localhost:3000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer <auth-key>" \
   -d '{"model":"gpt-5","messages":[{"role":"user","content":"Introduce this project"}],"stream":true}'
+```
+
+</details>
+
+<details>
+<summary>Stored conversations (optional)</summary>
+
+Text requests run as temporary upstream conversations by default: every request resends the full history and nothing is kept in the account. `/v1/chat/completions` accepts an optional `conversation` field to use a stored conversation instead:
+
+- `"conversation": {"store": true}` starts a conversation in one upstream account and sends `messages` as its first turn.
+- `"conversation": {"id": "<conversation id>"}` continues that conversation in the same upstream account; `messages` contains only the new messages. The turn continues after the conversation's current last message, or after `"parent_message_id"` when given.
+
+Non-streaming responses and the last streaming chunk carry `conversation` with `id` (pass it back to continue), `chatgpt_conversation_id`, `message_id` of this reply, and `title` when known. The first streaming chunk already carries `id`, so after a dropped connection `GET /v1/conversations/{id}` reads back the reply upstream finished. A conversation id is valid only for the key that created it. Only text replies are supported (no image models or web search), and the response cache is not used.
+
+```bash
+curl http://localhost:3000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <auth-key>" \
+  -d '{"model":"gpt-5","messages":[{"role":"user","content":"Remember this number: 42"}],"conversation":{"store":true}}'
 ```
 
 </details>

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ [新增] Chat Completions 支持可选的 `conversation` 字段使用保存的会话：`{"store": true}` 新建、`{"id": ...}` 在同一个上游账号的同一个会话里接着问（只发新消息，可用 `parent_message_id` 指定接在哪条消息后）；响应带会话 id、上游会话 id、回复消息 id 和标题；新增 `GET /v1/conversations/{id}` 读回会话（连接中断后取回上游已答完的回复）和 `GET /v1/conversations/{id}/files/{file_id}` 下载会话里用户上传的附件。会话 id 带签名、只对创建它的密钥有效；不传 `conversation` 时行为不变。
 + [修复] 文本接口（Chat Completions、Responses、Messages）只输出写给用户的回复：推理模型同一轮里的思考、调用工具的代码（如看图时用 Python 裁剪）和工具输出不再混进回答，工具调用前后的两段回复以空行分段；回复消息带 `end_turn` 结束后立即结束流，不再等待标题和统计事件。
 
 ## 3.2.11 - 2026-11-30

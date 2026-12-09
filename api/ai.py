@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from api.image_inputs import parse_image_edit_request, read_image_sources
@@ -26,6 +26,7 @@ from services.protocol import (
     openai_search,
 )
 from services.protocol.conversation import validate_image_output_request
+from services.protocol.stored_conversation import conversation_owner, read_conversation, read_conversation_file
 from utils.helper import has_response_image_generation_tool, is_image_chat_request, parse_image_count
 
 
@@ -187,6 +188,8 @@ def create_router() -> APIRouter:
             if key not in body.model_fields_set:
                 payload.pop(key, None)
         payload["base_url"] = resolve_image_base_url(request)
+        if "conversation" in payload:
+            payload["_conversation_owner"] = conversation_owner(identity)
         model = str(payload.get("model") or "auto")
         request_preview = request_text(payload.get("prompt"), payload.get("messages"))
         image_chat = is_image_chat_request(payload)
@@ -203,6 +206,32 @@ def create_router() -> APIRouter:
         call.attach_trace_metadata(payload)
         await filter_or_log(call, request_preview)
         return await call.run(openai_v1_chat_complete.handle, payload)
+
+    @router.get("/v1/conversations/{conversation_id}")
+    async def get_conversation(conversation_id: str, authorization: str | None = Header(default=None)):
+        identity = require_identity(authorization)
+        try:
+            return await run_in_threadpool(read_conversation, conversation_owner(identity), conversation_id)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail={"error": str(exc)}) from exc
+
+    @router.get("/v1/conversations/{conversation_id}/files/{file_id}")
+    async def get_conversation_file(conversation_id: str, file_id: str, authorization: str | None = Header(default=None)):
+        identity = require_identity(authorization)
+        try:
+            data, media_type = await run_in_threadpool(
+                read_conversation_file,
+                conversation_owner(identity),
+                conversation_id,
+                file_id,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail={"error": str(exc)}) from exc
+        return Response(content=data, media_type=media_type, headers={"Cache-Control": "private, max-age=86400"})
 
     @router.post("/v1/responses")
     async def create_response(body: ResponseCreateRequest, authorization: str | None = Header(default=None)):

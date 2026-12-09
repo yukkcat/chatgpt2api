@@ -74,6 +74,18 @@ metadata writes. It does not serialize upstream calls across processes.
 See [critical-flows.md](critical-flows.md#upstream-account-memory-maintenance)
 for verification and protocol evidence.
 
+### Stored conversations
+
+`POST /v1/chat/completions` accepts an optional `conversation` object for text
+models. `services/protocol/stored_conversation.py` owns the signed conversation
+handle, account pinning, and the read projections behind
+`GET /v1/conversations/{id}` and `GET /v1/conversations/{id}/files/{file_id}`.
+The handle carries the Upstream Account and ChatGPT conversation IDs and is
+signed for the calling User Key, so no local state is persisted; ChatGPT keeps
+the conversation. A continued conversation always runs on its own account and
+is never switched; stored requests bypass the chat completion cache.
+`OpenAIBackendAPI` owns the upstream payload flags and attachment download.
+
 ## Domain and persistence ownership
 
 | Domain | Owning Module | Stable Interface/output | Persistence |

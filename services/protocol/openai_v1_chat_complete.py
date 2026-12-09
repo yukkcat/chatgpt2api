@@ -24,6 +24,7 @@ from services.protocol.conversation import (
     validate_image_output_request,
 )
 from services.protocol.reasoning import thinking_effort_from_body
+from services.protocol.stored_conversation import StoredConversation, stored_conversation_from_body
 from services.protocol.web_search_tool import (
     WEB_SEARCH_TOOL_TYPES,
     has_unsupported_tools,
@@ -132,29 +133,29 @@ def stream_text_chat_completion(
     messages: list[dict[str, Any]],
     model: str,
     thinking_effort: str = "",
+    stored: StoredConversation | None = None,
 ) -> Iterator[dict[str, Any]]:
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
     sent_role = False
-    request = ConversationRequest(model=model, messages=messages, thinking_effort=thinking_effort)
+    request = ConversationRequest(model=model, messages=messages, thinking_effort=thinking_effort, stored=stored)
+
+    def chunk(delta: dict[str, Any], finish_reason: str | None = None) -> dict[str, Any]:
+        payload = completion_chunk(model, delta, finish_reason, completion_id, created)
+        # The first chunk carries the handle so an interrupted stream can be read back later.
+        if stored is not None and (delta.get("role") or finish_reason):
+            payload["conversation"] = stored.projection()
+        return _with_log_metadata(payload, _backend_account_email(backend), stored.conversation_id if stored else "")
+
     for delta_text in stream_text_deltas(backend, request):
         if not sent_role:
             sent_role = True
-            yield _with_log_metadata(
-                completion_chunk(model, {"role": "assistant", "content": delta_text}, None, completion_id, created),
-                _backend_account_email(backend),
-            )
+            yield chunk({"role": "assistant", "content": delta_text})
         else:
-            yield _with_log_metadata(
-                completion_chunk(model, {"content": delta_text}, None, completion_id, created),
-                _backend_account_email(backend),
-            )
+            yield chunk({"content": delta_text})
     if not sent_role:
-        yield _with_log_metadata(
-            completion_chunk(model, {"role": "assistant", "content": ""}, None, completion_id, created),
-            _backend_account_email(backend),
-        )
-    yield _with_log_metadata(completion_chunk(model, {}, "stop", completion_id, created), _backend_account_email(backend))
+        yield chunk({"role": "assistant", "content": ""})
+    yield chunk({}, "stop")
 
 
 def collect_chat_content(chunks: Iterable[dict[str, Any]]) -> str:
@@ -201,9 +202,9 @@ def chat_image_args(body: dict[str, Any]) -> tuple[str, str, int, list[tuple[byt
     return model, prompt, parse_image_count(body.get("n")), images, base_url, output_format, frame_count, frame_duration_ms
 
 
-def text_chat_parts(body: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+def text_chat_parts(body: dict[str, Any], *, global_system: bool = True) -> tuple[str, list[dict[str, Any]]]:
     model = str(body.get("model") or "auto").strip() or "auto"
-    messages = normalize_text_messages(normalize_messages(chat_messages_from_body(body)))
+    messages = normalize_text_messages(normalize_messages(chat_messages_from_body(body), global_system=global_system))
     if has_unsupported_tools(body, WEB_SEARCH_TOOL_TYPES):
         messages.insert(0, {"role": "system", "content": TOOL_UNAVAILABLE_SYSTEM_MESSAGE})
     return model, messages
@@ -350,17 +351,42 @@ def stream_image_chat_completion(image_outputs: Iterable[ImageOutput], model: st
     yield completion_chunk(model, {}, "stop", completion_id, created)
 
 
-def text_completion_response(model: str, messages: list[dict[str, Any]], thinking_effort: str) -> dict[str, Any]:
-    backend = text_backend()
+def text_completion_response(
+    model: str,
+    messages: list[dict[str, Any]],
+    thinking_effort: str,
+    stored: StoredConversation | None = None,
+) -> dict[str, Any]:
+    backend = (stored.backend() if stored is not None else None) or text_backend()
     response = completion_response(
         model,
-        collect_text(backend, ConversationRequest(model=model, messages=messages, thinking_effort=thinking_effort)),
+        collect_text(backend, ConversationRequest(model=model, messages=messages, thinking_effort=thinking_effort, stored=stored)),
         messages=messages,
     )
-    return _with_log_metadata(response, _backend_account_email(backend))
+    if stored is not None:
+        response["conversation"] = stored.projection()
+    return _with_log_metadata(response, _backend_account_email(backend), stored.conversation_id if stored else "")
+
+
+def stored_chat_completion(body: dict[str, Any], stored: StoredConversation) -> dict[str, Any] | Iterator[dict[str, Any]]:
+    """Run a text turn in a stored conversation; such turns are never served from the response cache."""
+    if is_image_chat_request(body) or is_web_search_chat_request(body):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "conversation is only supported for text replies", "code": "invalid_conversation"},
+        )
+    model, messages = text_chat_parts(body, global_system=not stored.continuing)
+    thinking_effort = thinking_effort_from_body(body)
+    if body.get("stream"):
+        backend = stored.backend() or text_backend()
+        return stream_text_chat_completion(backend, messages, model, thinking_effort, stored=stored)
+    return text_completion_response(model, messages, thinking_effort, stored=stored)
 
 
 def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
+    stored = stored_conversation_from_body(body)
+    if stored is not None:
+        return stored_chat_completion(body, stored)
     if body.get("stream"):
         if is_image_chat_request(body):
             validate_image_output_request(

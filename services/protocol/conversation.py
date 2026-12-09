@@ -453,9 +453,9 @@ def message_text(content: Any) -> str:
     return ""
 
 
-def normalize_messages(messages: object, system: Any = None) -> list[dict[str, Any]]:
+def normalize_messages(messages: object, system: Any = None, *, global_system: bool = True) -> list[dict[str, Any]]:
     normalized = []
-    if config.global_system_prompt:
+    if global_system and config.global_system_prompt:
         normalized.append({"role": "system", "content": config.global_system_prompt})
     system_text = message_text(system)
     if system_text:
@@ -685,6 +685,7 @@ class ConversationRequest:
     trace_image_perf: bool = False
     monitor_attempt: int = 0
     deadline_monotonic: float = 0.0
+    stored: Any = None  # StoredConversation | None: run the text turn in a stored conversation
 
 
 @dataclass
@@ -1207,8 +1208,14 @@ def conversation_events(
     frame_count: object = MISSING_IMAGE_OPTION,
     frame_duration_ms: object = MISSING_IMAGE_OPTION,
     thinking_effort: str = "",
+    conversation_id: str = "",
+    parent_message_id: str = "",
+    store: bool = False,
 ) -> Iterator[dict[str, Any]]:
-    normalized = normalize_messages(messages or ([{"role": "user", "content": prompt}] if prompt else []))
+    normalized = normalize_messages(
+        messages or ([{"role": "user", "content": prompt}] if prompt else []),
+        global_system=not conversation_id,
+    )
     image_model = is_supported_image_model(model)
     history_text = "" if image_model else assistant_history_text(normalized)
     history_messages = [] if image_model else assistant_history_messages(normalized)
@@ -1229,6 +1236,9 @@ def conversation_events(
         images=images if image_model else None,
         system_hints=["picture_v2"] if image_model else None,
         thinking_effort=thinking_effort if not image_model else "",
+        conversation_id=conversation_id,
+        parent_message_id=parent_message_id,
+        store=store,
     )
     yield from iter_conversation_payloads(
         payloads,
@@ -1305,6 +1315,7 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
     token = getattr(backend, "access_token", "")
     emitted = False
     auth_failures = 0
+    stored = request.stored
     while True:
         if token and token in attempted_tokens:
             raise RuntimeError("no available text account")
@@ -1317,23 +1328,32 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
             active_backend = OpenAIBackendAPI(access_token=token)
             _remember_text_account(active_backend, token)
             reply = ReplyText()
+            if stored is not None:
+                stored.start(active_backend)
             with closing(conversation_events(
                 active_backend,
                 messages=request.messages,
                 model=request.model,
                 prompt=request.prompt,
                 thinking_effort=request.thinking_effort,
+                conversation_id=stored.conversation_id if stored is not None else "",
+                parent_message_id=stored.parent_message_id if stored is not None else "",
+                store=stored is not None,
             )) as events:
                 for event in events:
                     structured_failure = event.get("_image_failure")
                     if isinstance(structured_failure, ImageFailure):
                         raise ImageFailureError(failure=structured_failure)
+                    if stored is not None:
+                        stored.observe(event)
                     delta = reply.delta(event)
                     if delta:
                         emitted = True
                         yield delta
                     if reply.finished:
                         break
+            if stored is not None:
+                stored.finish(active_backend, reply.message_id if reply.finished else "")
             account_service.mark_text_used(token)
             return
         except Exception as exc:
@@ -1358,7 +1378,9 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
                         "error": diagnostic_excerpt(schedule_error, 300),
                     })
                 auth_failures += 1
-            if auth_failure and not emitted and auth_failures < 2:
+            # A continued stored conversation lives in one Upstream Account and cannot switch.
+            pinned = stored is not None and stored.continuing
+            if auth_failure and not emitted and auth_failures < 2 and not pinned:
                 token = account_service.get_text_access_token(attempted_tokens)
                 if token:
                     continue

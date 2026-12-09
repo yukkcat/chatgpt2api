@@ -43,6 +43,12 @@ _Avoid_: Upstream account, access token
 A named control-panel permission currently represented by `admin_console` or `studio`.
 _Avoid_: Page visibility, role check
 
+### Text execution
+
+**Stored Conversation**:
+An opt-in Chat Completions conversation kept in one Upstream Account's ChatGPT history and addressed by a signed handle bound to the calling key and that account. Continuing it sends only new messages and never switches accounts; requests without it remain temporary upstream conversations.
+_Avoid_: Studio conversation history, response cache, Image Task
+
 ### Image execution
 
 **Image Task**:

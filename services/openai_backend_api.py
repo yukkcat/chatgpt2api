@@ -886,20 +886,28 @@ class OpenAIBackendAPI:
             model: str,
             timezone: str,
             thinking_effort: str = "",
+            *,
+            conversation_id: str = "",
+            parent_message_id: str = "",
+            store: bool = False,
     ) -> Dict[str, Any]:
-        """把标准 messages 构造成 web 对话请求体。"""
+        """把标准 messages 构造成 web 对话请求体。
+
+        默认是临时会话；store=True 时保存到账号的对话记录，带 conversation_id 和
+        parent_message_id 时接在该会话的这条消息后面继续。
+        """
         payload = {
             "action": "next",
             "messages": self._api_messages_to_conversation_messages(messages),
             "model": model,
-            "parent_message_id": new_uuid(),
+            "parent_message_id": parent_message_id or new_uuid(),
             "conversation_mode": {"kind": "primary_assistant"},
             "conversation_origin": None,
             "force_paragen": False,
             "force_paragen_model_slug": "",
             "force_rate_limit": False,
             "force_use_sse": True,
-            "history_and_training_disabled": True,
+            "history_and_training_disabled": not store,
             "reset_rate_limits": False,
             "suggestions": [],
             "supported_encodings": [],
@@ -918,6 +926,8 @@ class OpenAIBackendAPI:
                 "screen_width": 2560,
             },
         }
+        if conversation_id:
+            payload["conversation_id"] = conversation_id
         normalized_effort = normalize_thinking_effort(thinking_effort)
         if normalized_effort:
             payload["thinking_effort"] = normalized_effort
@@ -3369,6 +3379,25 @@ class OpenAIBackendAPI:
         data = response.json()
         return data.get("download_url") or data.get("url") or ""
 
+    def download_conversation_file(self, conversation_id: str, file_id: str) -> bytes | None:
+        """下载会话里用户上传的附件；上游找不到时返回 None。"""
+        for path in (
+            f"/backend-api/files/download/{file_id}",
+            f"/backend-api/conversation/{conversation_id}/attachment/{file_id}/download",
+        ):
+            response = self.session.get(
+                self.base_url + path,
+                headers=self._headers(path, {"Accept": "application/json"}),
+                timeout=60,
+            )
+            if response.status_code == 404:
+                continue
+            ensure_ok(response, path)
+            url = self._download_url_from_response(response)
+            if url:
+                return self.download_image_bytes([url])[0]
+        return None
+
     def _query_backend_tasks(
         self,
         conversation_id: str = "",
@@ -3703,6 +3732,9 @@ class OpenAIBackendAPI:
             images: Optional[list[str]] = None,
             system_hints: Optional[list[str]] = None,
             thinking_effort: str = "",
+            conversation_id: str = "",
+            parent_message_id: str = "",
+            store: bool = False,
     ) -> Iterator[str]:
         system_hints = system_hints or []
         if "picture_v2" in system_hints:
@@ -3713,7 +3745,15 @@ class OpenAIBackendAPI:
         self._bootstrap()
         requirements = self._get_chat_requirements()
         path, timezone = self._chat_target()
-        payload = self._conversation_payload(normalized, model, timezone, thinking_effort=thinking_effort)
+        payload = self._conversation_payload(
+            normalized,
+            model,
+            timezone,
+            thinking_effort=thinking_effort,
+            conversation_id=conversation_id,
+            parent_message_id=parent_message_id,
+            store=store,
+        )
         response = self.session.post(
             self.base_url + path,
             headers=self._conversation_headers(path, requirements),
