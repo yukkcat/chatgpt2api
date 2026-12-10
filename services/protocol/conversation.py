@@ -861,6 +861,43 @@ def sanitize_output_text(text: str) -> str:
     return text
 
 
+def settled_output_text(raw_text: str) -> str:
+    """Return sanitized text that later chunks can only extend.
+
+    sanitize_output_text removes whitespace before punctuation and drops an
+    unfinished annotation marker, so trailing whitespace may disappear once the
+    next chunk arrives. Holding it back keeps streamed text append-only.
+    """
+    return sanitize_output_text(raw_text).rstrip()
+
+
+def _common_prefix_length(left: str, right: str) -> int:
+    limit = min(len(left), len(right))
+    index = 0
+    while index < limit and left[index] == right[index]:
+        index += 1
+    return index
+
+
+def rewritten_text_delta(previous: str, current: str, message_start: int) -> tuple[str, int]:
+    """Return the delta for a message whose earlier text changed, and its new start.
+
+    Streaming clients can only append, so resending the whole text duplicates
+    it. Send only what follows the part both versions share.
+    ``previous[:message_start]`` is text left over from earlier messages: the
+    current text may still carry it, or may hold only this message after a
+    full message or a replace patch.
+    """
+    own_previous = previous[message_start:]
+    if current.startswith(previous[:message_start]):
+        own_current = current[message_start:]
+    else:
+        # Leftover text is gone; it may have ended with whitespace this message never had.
+        own_previous = own_previous.lstrip()
+        own_current, message_start = current, 0
+    return own_current[_common_prefix_length(own_previous, own_current):], message_start
+
+
 def assistant_raw_text(event: dict[str, Any], current_text: str = "", history_text: str = "") -> str:
     for candidate in (event, event.get("v")):
         if not isinstance(candidate, dict):
@@ -1150,6 +1187,9 @@ def iter_conversation_payloads(
     state = ConversationState()
     history_messages = history_messages or []
     history_index = 0
+    # Message whose text state.text currently ends with, and where that text starts.
+    text_message_id = ""
+    text_message_start = 0
     for payload in payloads:
         # print(f"[upstream_sse] {payload}", flush=True)
         if not payload:
@@ -1178,11 +1218,23 @@ def iter_conversation_payloads(
             history_index += 1
             state.raw_text = ""
             state.text = ""
+            text_message_id, text_message_start = "", 0
             continue
-        next_text = sanitize_output_text(next_raw_text)
+        next_text = settled_output_text(next_raw_text)
         state.raw_text = next_raw_text
         if next_text != state.text:
-            delta = next_text[len(state.text):] if next_text.startswith(state.text) else next_text
+            message_id = str(state.message_facts.get("message_id") or "")
+            if next_text.startswith(state.text):
+                delta = next_text[len(state.text):]
+                if message_id != text_message_id:
+                    text_message_id, text_message_start = message_id, len(state.text)
+            elif message_id and message_id == text_message_id:
+                # The same message was rewritten, for example a citation marker
+                # became text or a replace patch arrived.
+                delta, text_message_start = rewritten_text_delta(state.text, next_text, text_message_start)
+            else:
+                delta = next_text
+                text_message_id, text_message_start = message_id, 0
             state.text = next_text
             yield conversation_base_event("conversation.delta", state, raw=event, delta=delta)
             continue
