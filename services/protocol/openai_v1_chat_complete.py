@@ -24,6 +24,7 @@ from services.protocol.conversation import (
     validate_image_output_request,
 )
 from services.protocol.reasoning import thinking_effort_from_body
+from services.protocol.tool_capabilities import tools_dropped_warning
 from services.protocol.web_search_tool import (
     WEB_SEARCH_TOOL_TYPES,
     has_unsupported_tools,
@@ -350,14 +351,43 @@ def stream_image_chat_completion(image_outputs: Iterable[ImageOutput], model: st
     yield completion_chunk(model, {}, "stop", completion_id, created)
 
 
-def text_completion_response(model: str, messages: list[dict[str, Any]], thinking_effort: str) -> dict[str, Any]:
+def text_completion_response(
+    model: str,
+    messages: list[dict[str, Any]],
+    thinking_effort: str,
+    body: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     backend = text_backend()
     response = completion_response(
         model,
         collect_text(backend, ConversationRequest(model=model, messages=messages, thinking_effort=thinking_effort)),
         messages=messages,
     )
-    return _with_log_metadata(response, _backend_account_email(backend))
+    response = _with_log_metadata(response, _backend_account_email(backend))
+    warning = tools_dropped_warning(body) if body is not None else None
+    if warning:
+        response["warnings"] = [warning]
+    return response
+
+
+def _stream_with_tool_warnings(
+    chunks: Iterable[dict[str, Any]],
+    warning: dict[str, Any] | None,
+) -> Iterator[dict[str, Any]]:
+    """Pass the stream through, adding trailing warnings to the last chunk."""
+
+    if not warning:
+        yield from chunks
+        return
+    pending: dict[str, Any] | None = None
+    for chunk in chunks:
+        if pending is not None:
+            yield pending
+        pending = chunk
+    if pending is not None:
+        pending = dict(pending)
+        pending["warnings"] = [warning]
+        yield pending
 
 
 def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
@@ -374,9 +404,12 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
             return stream_web_search_chat_completion(messages, model)
         thinking_effort = thinking_effort_from_body(body)
         key = cache_key(body, messages, stream=True)
-        return chat_completion_cache.get_or_compute_stream(
-            key,
-            lambda: stream_text_chat_completion(text_backend(), messages, model, thinking_effort),
+        return _stream_with_tool_warnings(
+            chat_completion_cache.get_or_compute_stream(
+                key,
+                lambda: stream_text_chat_completion(text_backend(), messages, model, thinking_effort),
+            ),
+            tools_dropped_warning(body),
         )
     if is_image_chat_request(body):
         return image_chat_response(body)
@@ -387,5 +420,5 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
     key = cache_key(body, messages, stream=False)
     return chat_completion_cache.get_or_compute_response(
         key,
-        lambda: text_completion_response(model, messages, thinking_effort),
+        lambda: text_completion_response(model, messages, thinking_effort, body),
     )
