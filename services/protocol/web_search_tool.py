@@ -6,18 +6,18 @@ from typing import Any, Callable
 from services.account_service import account_service
 from services.openai_backend_api import OpenAIBackendAPI
 from services.protocol.search_execution import execute_search
+from services.protocol.tool_capabilities import (
+    WEB_SEARCH_TOOL_TYPES,
+    has_unsupported_tools,
+    tool_type as _tool_type,
+)
 
-WEB_SEARCH_TOOL_TYPES = {"web_search", "web_search_preview", "web_search_preview_2025_03_11"}
 SEARCH_TIMEOUT_SECS = 600.0
 SEARCH_CHAT_MODEL_PREFIXES = (
     "gpt-4o-search-preview",
     "gpt-4o-mini-search-preview",
     "gpt-5-search-api",
 )
-
-
-def _tool_type(tool: object) -> str:
-    return str(tool.get("type") or "").strip() if isinstance(tool, dict) else ""
 
 
 def has_web_search_tool(body: dict[str, Any]) -> bool:
@@ -38,13 +38,6 @@ def is_web_search_chat_request(body: dict[str, Any]) -> bool:
             for prefix in SEARCH_CHAT_MODEL_PREFIXES
         )
     )
-
-
-def has_unsupported_tools(body: dict[str, Any], allowed_types: set[str]) -> bool:
-    tools = body.get("tools")
-    if not isinstance(tools, list):
-        return False
-    return any(_tool_type(tool) not in allowed_types for tool in tools if isinstance(tool, dict))
 
 
 def message_text(value: object) -> str:
