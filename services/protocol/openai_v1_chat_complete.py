@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from typing import Any, Iterable, Iterator
@@ -24,10 +25,19 @@ from services.protocol.conversation import (
     validate_image_output_request,
 )
 from services.protocol.reasoning import thinking_effort_from_body
+from services.protocol.tool_prompt import (
+    build_tool_prompt,
+    parse_tool_calls,
+    streamable_text,
+    strip_tool_markup,
+    tool_call_markup,
+    tool_meta,
+)
 from services.protocol.web_search_tool import (
     WEB_SEARCH_TOOL_TYPES,
     has_unsupported_tools,
     is_web_search_chat_request,
+    message_text,
     run_web_search,
     search_query_from_messages,
     text_with_url_citations,
@@ -46,6 +56,10 @@ TOOL_UNAVAILABLE_SYSTEM_MESSAGE = (
     "or file operations. Do not claim to have run tools or inspected external resources. "
     "If a user asks you to use a tool, say that tool execution is unavailable through this backend."
 )
+
+FUNCTION_TOOL_TYPE = "function"
+SYSTEM_ROLES = {"system", "developer"}
+TOOL_RESULT_TEMPLATE = "Tool result ({tool_call_id}):\n{content}"
 
 
 def completion_chunk(model: str, delta: dict[str, Any], finish_reason: str | None = None, completion_id: str = "", created: int | None = None) -> dict[str, Any]:
@@ -201,11 +215,78 @@ def chat_image_args(body: dict[str, Any]) -> tuple[str, str, int, list[tuple[byt
     return model, prompt, parse_image_count(body.get("n")), images, base_url, output_format, frame_count, frame_duration_ms
 
 
+def function_tools(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """OpenAI `type: function` tools, which the web backend can only emulate in the prompt."""
+    tools = body.get("tools")
+    if not isinstance(tools, list):
+        return []
+    return [
+        tool for tool in tools
+        if isinstance(tool, dict)
+        and str(tool.get("type") or FUNCTION_TOOL_TYPE).strip() == FUNCTION_TOOL_TYPE
+        and tool_meta(tool)[0]
+    ]
+
+
+def tool_call_arguments(call: dict[str, Any]) -> str:
+    function = call.get("function") if isinstance(call.get("function"), dict) else {}
+    arguments = function.get("arguments", call.get("arguments"))
+    if isinstance(arguments, str):
+        return arguments
+    return json.dumps(arguments or {}, ensure_ascii=False)
+
+
+def tool_history_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Render tool calls and tool results as prompt text, since the backend cannot execute them."""
+    output: list[dict[str, Any]] = []
+    for message in messages:
+        role = str(message.get("role") or "").strip().lower()
+        if role == "tool":
+            output.append({
+                "role": "user",
+                "content": TOOL_RESULT_TEMPLATE.format(
+                    tool_call_id=str(message.get("tool_call_id") or "").strip(),
+                    content=message_text(message.get("content")),
+                ),
+            })
+            continue
+        calls = message.get("tool_calls")
+        if role == "assistant" and isinstance(calls, list) and calls:
+            blocks = [
+                tool_call_markup(tool_meta(call)[0], tool_call_arguments(call))
+                for call in calls
+                if isinstance(call, dict) and tool_meta(call)[0]
+            ]
+            text = message_text(message.get("content"))
+            content = "\n\n".join(part for part in (text, *blocks) if part)
+            output.append({"role": "assistant", "content": content})
+            continue
+        output.append({key: value for key, value in message.items() if key != "tool_calls"})
+    return output
+
+
+def with_adapter_system_message(messages: list[dict[str, Any]], content: str) -> list[dict[str, Any]]:
+    """Insert an adapter system message after the caller's own system prompt, never before it."""
+    if not content:
+        return messages
+    index = 0
+    while index < len(messages) and str(messages[index].get("role") or "").strip().lower() in SYSTEM_ROLES:
+        index += 1
+    return [*messages[:index], {"role": "system", "content": content}, *messages[index:]]
+
+
 def text_chat_parts(body: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
     model = str(body.get("model") or "auto").strip() or "auto"
-    messages = normalize_text_messages(normalize_messages(chat_messages_from_body(body)))
-    if has_unsupported_tools(body, WEB_SEARCH_TOOL_TYPES):
-        messages.insert(0, {"role": "system", "content": TOOL_UNAVAILABLE_SYSTEM_MESSAGE})
+    raw_messages = chat_messages_from_body(body)
+    tools = function_tools(body)
+    if tools:
+        raw_messages = tool_history_messages(raw_messages)
+    messages = normalize_text_messages(normalize_messages(raw_messages))
+    tool_prompt = build_tool_prompt(tools)
+    if tool_prompt:
+        messages = with_adapter_system_message(messages, tool_prompt)
+    elif has_unsupported_tools(body, WEB_SEARCH_TOOL_TYPES | {FUNCTION_TOOL_TYPE}):
+        messages = with_adapter_system_message(messages, TOOL_UNAVAILABLE_SYSTEM_MESSAGE)
     return model, messages
 
 
@@ -350,14 +431,112 @@ def stream_image_chat_completion(image_outputs: Iterable[ImageOutput], model: st
     yield completion_chunk(model, {}, "stop", completion_id, created)
 
 
-def text_completion_response(model: str, messages: list[dict[str, Any]], thinking_effort: str) -> dict[str, Any]:
+def text_completion_response(
+    model: str,
+    messages: list[dict[str, Any]],
+    thinking_effort: str,
+    tools: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     backend = text_backend()
-    response = completion_response(
-        model,
-        collect_text(backend, ConversationRequest(model=model, messages=messages, thinking_effort=thinking_effort)),
-        messages=messages,
-    )
+    text = collect_text(backend, ConversationRequest(model=model, messages=messages, thinking_effort=thinking_effort))
+    if tools:
+        response = tool_completion_response(model, text, messages)
+    else:
+        response = completion_response(model, text, None, messages)
     return _with_log_metadata(response, _backend_account_email(backend))
+
+
+def tool_call_payloads(calls: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": f"call_{uuid.uuid4().hex[:24]}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
+        }
+        for name, arguments in calls
+    ]
+
+
+def tool_completion_response(model: str, text: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
+    calls = parse_tool_calls(text)
+    if not calls:
+        return completion_response(model, strip_tool_markup(text), None, messages)
+    response = completion_response(model, text, None, messages)
+    response["choices"][0]["message"] = {
+        "role": "assistant",
+        "content": strip_tool_markup(text) or None,
+        "tool_calls": tool_call_payloads(calls),
+    }
+    response["choices"][0]["finish_reason"] = "tool_calls"
+    return response
+
+
+def stream_tool_chat_completion(
+    backend,
+    messages: list[dict[str, Any]],
+    model: str,
+    thinking_effort: str = "",
+) -> Iterator[dict[str, Any]]:
+    """Stream a completion that swallows prompt-level tool markup and emits OpenAI `tool_calls`."""
+    completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+    created = int(time.time())
+    account_email = _backend_account_email(backend)
+    current_text = ""
+    streamed_text = ""
+    started = False
+
+    def chunk(delta: dict[str, Any], finish_reason: str | None = None) -> dict[str, Any]:
+        return _with_log_metadata(
+            completion_chunk(model, delta, finish_reason, completion_id, created),
+            account_email,
+        )
+
+    for raw_chunk in stream_text_chat_completion(backend, messages, model, thinking_effort):
+        if not account_email:
+            account_email = str(raw_chunk.get("_account_email") or "").strip()
+        choices = raw_chunk.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+        delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+        text_delta = str(delta.get("content") or "")
+        if text_delta:
+            current_text += text_delta
+            visible_text = streamable_text(current_text)
+            if visible_text.startswith(streamed_text) and len(visible_text) > len(streamed_text):
+                piece = visible_text[len(streamed_text):]
+                streamed_text = visible_text
+                if started:
+                    yield chunk({"content": piece})
+                else:
+                    started = True
+                    yield chunk({"role": "assistant", "content": piece})
+        if not choice.get("finish_reason"):
+            continue
+        calls = parse_tool_calls(current_text)
+        final_text = strip_tool_markup(current_text)
+        if calls:
+            if final_text.startswith(streamed_text) and len(final_text) > len(streamed_text):
+                piece = final_text[len(streamed_text):]
+                streamed_text = final_text
+                if started:
+                    yield chunk({"content": piece})
+                else:
+                    started = True
+                    yield chunk({"role": "assistant", "content": piece})
+            if not started:
+                started = True
+                yield chunk({"role": "assistant", "content": ""})
+            tool_calls = tool_call_payloads(calls)
+            for index, tool_call in enumerate(tool_calls):
+                yield chunk({"tool_calls": [{**tool_call, "index": index}]})
+            yield chunk({}, "tool_calls")
+            return
+        if not started:
+            yield chunk({"role": "assistant", "content": final_text})
+        elif final_text.startswith(streamed_text) and len(final_text) > len(streamed_text):
+            yield chunk({"content": final_text[len(streamed_text):]})
+        yield chunk({}, "stop")
+        return
+    yield chunk({}, "stop")
 
 
 def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
@@ -370,10 +549,16 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
             )
             return image_chat_events(body)
         model, messages = text_chat_parts(body)
+        tools = function_tools(body)
         if is_web_search_chat_request(body) and not has_unsupported_tools(body, WEB_SEARCH_TOOL_TYPES):
             return stream_web_search_chat_completion(messages, model)
         thinking_effort = thinking_effort_from_body(body)
         key = cache_key(body, messages, stream=True)
+        if tools:
+            return chat_completion_cache.get_or_compute_stream(
+                key,
+                lambda: stream_tool_chat_completion(text_backend(), messages, model, thinking_effort),
+            )
         return chat_completion_cache.get_or_compute_stream(
             key,
             lambda: stream_text_chat_completion(text_backend(), messages, model, thinking_effort),
@@ -381,11 +566,12 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
     if is_image_chat_request(body):
         return image_chat_response(body)
     model, messages = text_chat_parts(body)
+    tools = function_tools(body)
     if is_web_search_chat_request(body) and not has_unsupported_tools(body, WEB_SEARCH_TOOL_TYPES):
         return web_search_chat_response(messages, model)
     thinking_effort = thinking_effort_from_body(body)
     key = cache_key(body, messages, stream=False)
     return chat_completion_cache.get_or_compute_response(
         key,
-        lambda: text_completion_response(model, messages, thinking_effort),
+        lambda: text_completion_response(model, messages, thinking_effort, tools),
     )
