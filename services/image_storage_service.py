@@ -28,6 +28,9 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}
 IMAGE_SYNC_MERGE_BATCH_SIZE = 64
 IMAGE_MUTATION_BATCH_SIZE = 16
 
+# Catalog rows whose only copy is a local file are re-checked at this interval.
+_INDEX_PRUNE_INTERVAL_SECONDS = 300.0
+
 
 class ImageStorageError(RuntimeError):
     pass
@@ -269,6 +272,13 @@ class ImageStorageService:
         self._item_lock_dir = index_file.with_suffix(index_file.suffix + ".item-locks")
         self._sync_file_lock = index_file.with_suffix(index_file.suffix + ".sync.lock")
         self._remote_delete_file = index_file.with_suffix(index_file.suffix + ".remote-deletes.json")
+        # The catalog is one JSON document that is rewritten on every save, so
+        # keep the parsed snapshot plus pending saves in memory: reads no longer
+        # re-parse the whole file, and concurrent saves share one rewrite.
+        self._index_cache: dict[str, object] = {"fingerprint": None, "items": None, "pruned_at": 0.0}
+        self._index_cache_lock = Lock()
+        self._pending_saves: dict[str, dict[str, object]] = {}
+        self._pending_saves_lock = Lock()
 
     @contextmanager
     def _index_guard(self) -> Iterator[None]:
@@ -307,7 +317,21 @@ class ImageStorageService:
             return {}
         return {str(key): value for key, value in items.items() if isinstance(value, dict)}
 
+    def _index_fingerprint(self) -> tuple[int, int] | None:
+        try:
+            stat = self.index_file.stat()
+        except OSError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size)
+
     def _load_clean_index(self) -> dict[str, dict[str, object]]:
+        fingerprint = self._index_fingerprint()
+        if fingerprint is not None:
+            with self._index_cache_lock:
+                if self._index_cache["fingerprint"] == fingerprint:
+                    cached = self._index_cache["items"]
+                    if isinstance(cached, dict):
+                        return dict(cached)
         items = self._load_index()
         clean: dict[str, dict[str, object]] = {}
         for rel, item in items.items():
@@ -320,10 +344,50 @@ class ImageStorageService:
             if "webdav" not in item and storage in {"webdav", "both"}:
                 item["webdav"] = True
             clean[rel] = item
-        return clean
+        with self._index_cache_lock:
+            self._index_cache["fingerprint"] = fingerprint
+            self._index_cache["items"] = clean
+        return dict(clean)
+
+    def _prune_missing_local_entries_locked(
+        self,
+        items: dict[str, dict[str, object]],
+        *,
+        force: bool = False,
+    ) -> int:
+        """Drop catalog rows whose only copy is a local file that is gone.
+
+        Images are retained for a short window, but catalog rows used to live
+        forever, so the JSON grew to tens of megabytes and every save had to
+        rewrite it.  This keeps the catalog bounded by what still exists.
+        """
+        now = time.monotonic()
+        with self._index_cache_lock:
+            last_pruned = float(self._index_cache["pruned_at"] or 0.0)
+            if not force and now - last_pruned < _INDEX_PRUNE_INTERVAL_SECONDS:
+                return 0
+            self._index_cache["pruned_at"] = now
+        removed = 0
+        for rel in list(items):
+            item = items.get(rel)
+            if isinstance(item, dict) and (not item.get("local") or item.get("webdav")):
+                continue
+            try:
+                path = image_local_path(rel)
+            except Exception:
+                continue
+            if path.is_file():
+                continue
+            items.pop(rel, None)
+            removed += 1
+        return removed
 
     def _save_index(self, items: dict[str, dict[str, object]]) -> None:
         _write_json_object(self.index_file, {"items": items})
+        snapshot = {str(key): value for key, value in items.items() if isinstance(value, dict)}
+        with self._index_cache_lock:
+            self._index_cache["items"] = snapshot
+            self._index_cache["fingerprint"] = self._index_fingerprint()
 
     @staticmethod
     def _new_generation() -> str:
@@ -460,6 +524,27 @@ class ImageStorageService:
         relative_dir = Path(now.strftime("%Y"), now.strftime("%m"), now.strftime("%d"))
         return f"{relative_dir.as_posix()}/{filename}"
 
+    def _commit_index_saves(self, rel: str, item: dict[str, object]) -> None:
+        """Persist one catalog row, coalescing concurrent saves into one write."""
+        with self._pending_saves_lock:
+            self._pending_saves[rel] = item
+        with self._index_guard():
+            with self._pending_saves_lock:
+                pending = dict(self._pending_saves)
+                self._pending_saves.clear()
+            pending[rel] = item
+            items = self._load_clean_index()
+            changed = False
+            for pending_rel, pending_item in pending.items():
+                current = items.get(pending_rel)
+                if isinstance(current, dict) and self._item_generation(current) == self._item_generation(pending_item):
+                    continue
+                items[pending_rel] = pending_item
+                changed = True
+            if changed:
+                self._prune_missing_local_entries_locked(items)
+                self._save_index(items)
+
     def save(
         self,
         image_data: bytes,
@@ -517,10 +602,8 @@ class ImageStorageService:
             }
             if dimensions:
                 item["width"], item["height"] = dimensions
+            self._commit_index_saves(rel, item)
             with self._index_guard():
-                items = self._load_clean_index()
-                items[rel] = item
-                self._save_index(items)
                 pending = self._load_remote_delete_pending()
                 if rel in pending:
                     pending.pop(rel, None)
